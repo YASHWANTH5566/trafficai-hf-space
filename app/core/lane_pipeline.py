@@ -41,7 +41,7 @@ class LanePipeline:
     def __init__(self, lane: LaneName, source: str, shared_model) -> None:
         self.lane = lane
         self.source = source
-        self._model = shared_model  # shared ultralytics.YOLO instance across all 4 lanes
+        self._model = shared_model  # this lane's dedicated ultralytics.YOLO instance (NOT shared with other lanes - see VideoEngine.start())
         self._tracker = ByteTrackWrapper()
         self._counter = LaneCounter(
             lane=lane, frame_width=settings.frame_width, frame_height=settings.frame_height

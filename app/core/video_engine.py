@@ -1,10 +1,10 @@
 """
-Top-level orchestrator: owns the shared YOLO model, all four `LanePipeline`
-instances, and the `SignalScheduler`. Runs a lightweight control-loop thread
-that periodically pulls each lane's latest perception state, feeds it to the
-scheduler, applies the resulting signal colors back to each lane (so wait
-timers tick correctly), and publishes the combined `IntersectionState` for the
-API/WebSocket layer to read.
+Top-level orchestrator: owns all four `LanePipeline` instances (each with its
+own YOLO model instance - see note below) and the `SignalScheduler`. Runs a
+lightweight control-loop thread that periodically pulls each lane's latest
+perception state, feeds it to the scheduler, applies the resulting signal
+colors back to each lane (so wait timers tick correctly), and publishes the
+combined `IntersectionState` for the API/WebSocket layer to read.
 
 This is the one object the FastAPI app depends on; everything else
 (detection, tracking, counting, decision) is reachable only through it.
@@ -25,7 +25,6 @@ logger = get_logger(__name__)
 
 class VideoEngine:
     def __init__(self) -> None:
-        self._model = None
         self._pipelines: dict[str, LanePipeline] = {}
         self._scheduler = SignalScheduler()
         self._latest_intersection_state: IntersectionState | None = None
@@ -35,10 +34,22 @@ class VideoEngine:
         self._control_hz = 2.0  # scheduler re-evaluation frequency; independent of per-lane inference FPS
 
     def start(self) -> None:
-        self._load_shared_model()
         sources = settings.video_sources
         for lane in LANE_NAMES:
-            pipeline = LanePipeline(lane=lane, source=sources[lane], shared_model=self._model)
+            # IMPORTANT: each lane gets its own YOLO model instance, not a
+            # shared one. ultralytics' `model.track()` mutates internal model
+            # state (it calls `model.fuse()` on first use, which deletes
+            # submodules in place) and is not safe to call concurrently from
+            # multiple threads on the same model object - sharing one model
+            # across the 4 per-lane threads caused a race where the second
+            # thread to call `.track()` found the batch-norm layers already
+            # removed by the first ("AttributeError: 'Conv' object has no
+            # attribute 'bn'"). Separate model instances cost some extra
+            # memory (~25MB each for yolov8n) but that's cheap, and since
+            # inference is CPU-bound either way, a shared-model-plus-lock
+            # design would just serialize all 4 lanes for no throughput gain.
+            model = self._load_model_instance(lane)
+            pipeline = LanePipeline(lane=lane, source=sources[lane], shared_model=model)
             self._pipelines[lane] = pipeline
             pipeline.start()
 
@@ -63,15 +74,16 @@ class VideoEngine:
 
     # ---- internal ----
 
-    def _load_shared_model(self) -> None:
+    def _load_model_instance(self, lane: str):
         from ultralytics import YOLO
 
-        logger.info("Loading shared YOLO model: %s", settings.model_weights)
-        self._model = YOLO(settings.model_weights)
+        logger.info("Loading YOLO model for lane=%s: %s", lane, settings.model_weights)
+        model = YOLO(settings.model_weights)
         try:
-            self._model.to(settings.device)
+            model.to(settings.device)
         except Exception:
-            logger.warning("Could not move shared model to device=%s", settings.device)
+            logger.warning("Could not move lane=%s model to device=%s", lane, settings.device)
+        return model
 
     def _control_loop(self) -> None:
         interval = 1.0 / self._control_hz

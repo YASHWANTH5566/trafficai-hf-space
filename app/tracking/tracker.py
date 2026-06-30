@@ -34,11 +34,15 @@ class ByteTrackWrapper:
         self._frame_index = 0
 
     def update(self, model, frame: np.ndarray) -> list[TrackedObject]:
-        """Run a tracked-detection pass on one frame using the shared YOLO model.
+        """Run a tracked-detection pass on one frame using this lane's YOLO model.
 
-        `model` is the underlying `ultralytics.YOLO` instance (shared across
-        lanes for memory efficiency); `persist=True` plus a per-lane `tracker`
-        config keeps each lane's track ID space independent.
+        `model` must be a YOLO instance dedicated to this lane/thread, not
+        shared with other lanes - `model.track()` mutates the model in place
+        on first call (it fuses conv+batchnorm layers), and is not safe to
+        call concurrently from multiple threads on the same model object.
+        See `VideoEngine.start()` for where each lane gets its own instance.
+        `persist=True` plus the `tracker` config keeps this lane's track ID
+        space independent across frames.
         """
         self._frame_index += 1
         results = model.track(
