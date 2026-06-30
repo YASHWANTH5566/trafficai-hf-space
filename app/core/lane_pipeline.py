@@ -80,8 +80,16 @@ class LanePipeline:
 
     def apply_signal(self, signal) -> None:
         """Called by the engine after the scheduler decides this lane's color,
-        so the wait tracker can be ticked with ground truth."""
-        self._wait_tracker.tick(signal)
+        so the wait tracker can be ticked with ground truth. Writes the
+        updated waiting time straight into the published state immediately
+        (rather than waiting for the next video frame to publish it), since
+        the control loop and the per-frame video loop run independently and
+        the wait clock needs to be visible to the API/dashboard in near
+        real time, not just whenever the next frame happens to be processed."""
+        waiting_time_s = self._wait_tracker.tick(signal)
+        with self._lock:
+            self._latest_state.signal = signal
+            self._latest_state.waiting_time_s = round(waiting_time_s, 1)
 
     # ---- internal ----
 
@@ -160,7 +168,7 @@ class LanePipeline:
             counts_by_class=self._counter.counts_by_class,
             queue_length_m=queue_m,
             density_pct=density_pct,
-            waiting_time_s=self._latest_state.waiting_time_s,  # ticked externally via apply_signal
+            waiting_time_s=self._wait_tracker.waiting_time_s,
             has_emergency=self._emergency_detector.has_active_emergency,
             emergency_class=primary_emergency.cls_name if primary_emergency else None,
             signal=self._latest_state.signal,
