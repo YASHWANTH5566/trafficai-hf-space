@@ -1,93 +1,124 @@
 """
-API routes: REST snapshot endpoints, the live WebSocket feed, and per-lane
-MJPEG video streaming (so the dashboard's four video panels show real bounding
-boxes without needing WebRTC).
+API routes for the batch upload-and-analyze flow.
+
+POST /api/analyze         - upload 4 videos, start a batch job, return job_id
+GET  /api/jobs/{job_id}   - poll job status + progress
+GET  /api/results/{job_id}/{lane} - stream the annotated output video for one lane
+GET  /api/health          - health check
 """
 from __future__ import annotations
 
-import asyncio
+import os
+import uuid
+from pathlib import Path
 
-import cv2
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+import aiofiles
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.api.ws_manager import manager
-from app.core.config import LANE_NAMES, settings
+from app.core.config import LANE_NAMES
+from app.core.job_models import Job, JobStatus, LaneProgress
+from app.core.job_runner import job_store, submit_job
 from app.core.logging_config import get_logger
-from app.core.video_engine import engine
 
 logger = get_logger(__name__)
 router = APIRouter()
 
+UPLOAD_DIR = Path("uploads")
+OUTPUT_DIR = Path("outputs")
+ALLOWED_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+MAX_UPLOAD_MB = 200
+
 
 @router.get("/api/health")
 async def health() -> dict:
-    return {"status": "ok", "app": settings.app_name, "environment": settings.environment}
+    return {"status": "ok"}
 
 
-@router.get("/api/state")
-async def get_state() -> JSONResponse:
-    """One-shot REST snapshot of the full intersection state - useful for
-    initial page load before the WebSocket connects, or for polling clients."""
-    state = engine.get_intersection_state()
-    if state is None:
-        return JSONResponse({"detail": "Engine not yet initialized"}, status_code=503)
-    return JSONResponse(content=state.model_dump(mode="json"))
+@router.post("/api/analyze")
+async def analyze(
+    north: UploadFile = File(...),
+    south: UploadFile = File(...),
+    east: UploadFile = File(...),
+    west: UploadFile = File(...),
+) -> JSONResponse:
+    """
+    Accept 4 uploaded video files (one per lane), save them to disk,
+    kick off a background batch job, and immediately return the job_id.
+    The client polls /api/jobs/{job_id} to track progress.
+    """
+    uploads = {"north": north, "south": south, "east": east, "west": west}
+    job_id = str(uuid.uuid4())
+    job_upload_dir = UPLOAD_DIR / job_id
+    job_upload_dir.mkdir(parents=True, exist_ok=True)
+
+    video_paths: dict[str, str] = {}
+    for lane, upload in uploads.items():
+        suffix = Path(upload.filename or "video.mp4").suffix.lower()
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"Unsupported file type for {lane}: {suffix}")
+
+        size_mb = 0
+        dest = job_upload_dir / f"{lane}{suffix}"
+        async with aiofiles.open(dest, "wb") as f:
+            while chunk := await upload.read(1024 * 1024):  # 1MB chunks
+                size_mb += len(chunk) / (1024 * 1024)
+                if size_mb > MAX_UPLOAD_MB:
+                    raise HTTPException(status_code=413, detail=f"{lane} video exceeds {MAX_UPLOAD_MB}MB limit")
+                await f.write(chunk)
+        video_paths[lane] = str(dest)
+        logger.info("Saved %s upload: %s (%.1fMB)", lane, dest, size_mb)
+
+    job = Job(job_id=job_id)
+    for lane in LANE_NAMES:
+        job.lane_progress[lane] = LaneProgress(lane=lane)
+
+    submit_job(job, video_paths)
+    return JSONResponse({"job_id": job_id, "status": "queued"}, status_code=202)
 
 
-@router.get("/api/lanes")
-async def get_lanes() -> dict:
-    return {"lanes": list(LANE_NAMES)}
+@router.get("/api/jobs/{job_id}")
+async def get_job(job_id: str) -> JSONResponse:
+    """Poll job status and progress. Returns full results when status==done."""
+    job = job_store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JSONResponse(job.model_dump(mode="json"))
 
 
-@router.websocket("/ws/intersection")
-async def intersection_ws(websocket: WebSocket) -> None:
-    """Pushes the full intersection state to connected dashboards at
-    `settings.ws_broadcast_hz`. The connection is read-light: clients aren't
-    expected to send anything, but we still consume incoming messages so the
-    socket doesn't fill its receive buffer, and to detect disconnects promptly."""
-    await manager.connect(websocket)
-    try:
-        while True:
-            await asyncio.sleep(1.0 / settings.ws_broadcast_hz)
-            state = engine.get_intersection_state()
-            if state is not None:
-                await websocket.send_text(state.model_dump_json())
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        logger.exception("WebSocket error")
-    finally:
-        await manager.disconnect(websocket)
-
-
-async def _mjpeg_generator(lane: str):
-    boundary = b"--frame"
-    stream_interval = 1.0 / max(1, settings.target_fps)
-    while True:
-        frame = engine.get_lane_frame(lane)
-        if frame is None:
-            await asyncio.sleep(stream_interval)
-            continue
-        ok, jpeg = await asyncio.to_thread(
-            lambda: cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        )
-        if not ok:
-            await asyncio.sleep(stream_interval)
-            continue
-        yield (
-            boundary + b"\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg.tobytes() + b"\r\n"
-        )
-        await asyncio.sleep(stream_interval)
-
-
-@router.get("/api/video/{lane}")
-async def video_feed(lane: str) -> StreamingResponse:
-    """MJPEG stream of the annotated (bounding-box-drawn) frames for one lane.
-    Consumed directly as an <img src="/api/video/north"> in the frontend -
-    no WebRTC/HLS complexity needed for a 4-camera intersection dashboard."""
+@router.get("/api/results/{job_id}/{lane}")
+async def stream_result_video(job_id: str, lane: str) -> StreamingResponse:
+    """Stream the annotated output video for one lane as an MP4."""
     if lane not in LANE_NAMES:
-        return JSONResponse({"detail": f"Unknown lane '{lane}'"}, status_code=404)
+        raise HTTPException(status_code=400, detail=f"Unknown lane: {lane}")
+
+    job = job_store.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != JobStatus.DONE:
+        raise HTTPException(status_code=409, detail="Job not finished yet")
+
+    lane_summary = job.results and job.results.lanes.get(lane)
+    if not lane_summary or not lane_summary.output_video_path:
+        raise HTTPException(status_code=404, detail=f"No output video for lane {lane}")
+
+    video_path = Path(lane_summary.output_video_path)
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Output video file not found on disk")
+
+    file_size = video_path.stat().st_size
+
+    async def video_stream():
+        async with aiofiles.open(video_path, "rb") as f:
+            while chunk := await f.read(1024 * 64):
+                yield chunk
+
     return StreamingResponse(
-        _mjpeg_generator(lane), media_type="multipart/x-mixed-replace; boundary=frame"
+        video_stream(),
+        media_type="video/mp4",
+        headers={
+            "Content-Length": str(file_size),
+            "Content-Disposition": f'attachment; filename="{lane}_annotated.mp4"',
+            "Accept-Ranges": "bytes",
+        },
     )

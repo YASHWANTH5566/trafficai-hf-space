@@ -24,7 +24,7 @@ COPY . .
 # Generate short synthetic placeholder clips (no external network dependency)
 # so the Space works out of the box. Swap in real footage afterward via the
 # HF web UI or git push - see videos/README.md.
-RUN mkdir -p videos models logs && \
+RUN mkdir -p videos models logs uploads outputs && \
     python generate_placeholder_videos.py
 
 # Pre-download YOLOv8-nano weights at build time (not first-request time) so

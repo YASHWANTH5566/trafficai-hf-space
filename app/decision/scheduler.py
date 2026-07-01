@@ -48,12 +48,17 @@ class PhaseState:
     phase: Phase
     active_lane: LaneName | None  # the lane currently green/yellow; None during all-red between cycles
     next_lane: LaneName | None
-    phase_started_at: float = field(default_factory=time.time)
+    clock: callable = time.time  # injectable for batch/simulated runs; defaults to wall-clock for live mode
+    phase_started_at: float = field(default=None)
     phase_duration_s: float = 0.0
     is_emergency: bool = False
 
+    def __post_init__(self) -> None:
+        if self.phase_started_at is None:
+            self.phase_started_at = self.clock()
+
     def remaining_s(self) -> float:
-        elapsed = time.time() - self.phase_started_at
+        elapsed = self.clock() - self.phase_started_at
         return max(0.0, self.phase_duration_s - elapsed)
 
     def is_expired(self) -> bool:
@@ -61,11 +66,21 @@ class PhaseState:
 
 
 class SignalScheduler:
-    """Stateful autonomous controller for one four-way intersection."""
+    """Stateful autonomous controller for one four-way intersection.
 
-    def __init__(self) -> None:
+    `clock` defaults to `time.time` (live mode: phases expire in real wall-
+    clock seconds, matching how a physical signal controller behaves). Batch
+    analysis mode (see `core/batch_analyzer.py`) passes a virtual clock tied
+    to simulated video time instead, so a 10-minute video can be processed
+    in well under 10 minutes of wall-clock CPU time while still producing a
+    correct, time-accurate signal timeline.
+    """
+
+    def __init__(self, clock: callable = time.time) -> None:
+        self._clock = clock
         self._phase = PhaseState(
-            phase=Phase.ALL_RED, active_lane=None, next_lane=None, phase_duration_s=settings.all_red_seconds
+            phase=Phase.ALL_RED, active_lane=None, next_lane=None,
+            clock=clock, phase_duration_s=settings.all_red_seconds,
         )
         self._total_vehicles_processed = 0
         self._cumulative_counts: dict[LaneName, int] = {lane: 0 for lane in LANE_NAMES}
@@ -139,6 +154,7 @@ class SignalScheduler:
                 phase=Phase.YELLOW,
                 active_lane=self._phase.active_lane,
                 next_lane=lane,
+                clock=self._clock,
                 phase_duration_s=settings.yellow_seconds,
                 is_emergency=True,
             )
@@ -147,6 +163,7 @@ class SignalScheduler:
                 phase=Phase.GREEN,
                 active_lane=lane,
                 next_lane=None,
+                clock=self._clock,
                 phase_duration_s=settings.max_green_seconds,  # upper bound; re-evaluated every tick anyway
                 is_emergency=True,
             )
@@ -157,6 +174,7 @@ class SignalScheduler:
                 phase=Phase.YELLOW,
                 active_lane=self._phase.active_lane,
                 next_lane=None,
+                clock=self._clock,
                 phase_duration_s=settings.yellow_seconds,
             )
         elif self._phase.phase == Phase.YELLOW:
@@ -165,6 +183,7 @@ class SignalScheduler:
                 phase=Phase.ALL_RED,
                 active_lane=None,
                 next_lane=self._phase.next_lane,  # carry forward an emergency target, if any
+                clock=self._clock,
                 phase_duration_s=settings.all_red_seconds,
             )
             if was_emergency and self._phase.next_lane:
@@ -178,6 +197,7 @@ class SignalScheduler:
                 phase=Phase.GREEN,
                 active_lane=next_lane,
                 next_lane=None,
+                clock=self._clock,
                 phase_duration_s=duration,
             )
             logger.info(
@@ -187,7 +207,8 @@ class SignalScheduler:
 
     def _advance_to_all_red(self) -> None:
         self._phase = PhaseState(
-            phase=Phase.ALL_RED, active_lane=None, next_lane=None, phase_duration_s=settings.all_red_seconds
+            phase=Phase.ALL_RED, active_lane=None, next_lane=None,
+            clock=self._clock, phase_duration_s=settings.all_red_seconds,
         )
 
     def _select_next_lane(self, lane_states: dict[LaneName, LaneState]) -> LaneName:
