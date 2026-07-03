@@ -1,6 +1,4 @@
-"""
-Batch analysis job models.
-"""
+"""Batch analysis job models."""
 from __future__ import annotations
 
 import time
@@ -9,15 +7,14 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
-from app.core.config import LaneName
 from app.core.models import SignalColor
 
 
 class JobStatus(str, Enum):
-    QUEUED = "queued"
+    QUEUED     = "queued"
     PROCESSING = "processing"
-    DONE = "done"
-    ERROR = "error"
+    DONE       = "done"
+    ERROR      = "error"
 
 
 class LaneProgress(BaseModel):
@@ -49,12 +46,15 @@ class LaneSummary(BaseModel):
     avg_density_pct: float = 0.0
     total_green_time_s: float = 0.0
     total_red_time_s: float = 0.0
+    times_given_green: int = 0
     max_waiting_time_s: float = 0.0
     average_priority_score: float = 0.0
     emergency_events: int = 0
     video_duration_s: float = 0.0
     frames_processed: int = 0
     output_video_path: str | None = None
+    # runtime helper — not serialised as a meaningful stat
+    elapsed_s: float = 0.0
 
 
 class JobResults(BaseModel):

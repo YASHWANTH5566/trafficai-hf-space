@@ -97,8 +97,24 @@ class Settings(BaseSettings):
     emergency_clear_grace_seconds: float = 2.0  # time with no emergency detection before exiting emergency mode
 
     # ---- WebSocket / API ----
-    ws_broadcast_hz: float = 5.0  # state pushes per second to connected dashboards
-    cors_origins: tuple[str, ...] = ("http://localhost:5173", "http://localhost:3000")
+    ws_broadcast_hz: float = 5.0
+    # Accept either a JSON array string (["https://x.vercel.app"]) or a plain
+    # comma-separated URL list (https://x.vercel.app,https://y.vercel.app)
+    # so the HF Space Variables UI works without needing JSON syntax.
+    cors_origins_str: str = "http://localhost:5173,http://localhost:3000"
+
+    @property
+    def cors_origins(self) -> list[str]:
+        raw = self.cors_origins_str.strip()
+        # If it looks like a JSON array, parse it
+        if raw.startswith("["):
+            import json
+            try:
+                return json.loads(raw)
+            except Exception:
+                pass
+        # Otherwise treat as comma-separated
+        return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
 
     @property
     def video_sources(self) -> dict[LaneName, str]:
